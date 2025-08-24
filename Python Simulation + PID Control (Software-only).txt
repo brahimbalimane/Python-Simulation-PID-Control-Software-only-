@@ -1,0 +1,223 @@
+# Re-create files after state reset and run the simulation again.
+code = r'''#!/usr/bin/env python3
+"""
+Solution 1: HVAC PID Simulation (software-only, single zone)
+
+Features
+- PID control (heating & cooling) with anti-windup and deadband
+- Short-cycle protection (min OFF time)
+- Daily schedule for heating/cooling setpoints
+- Simple thermal model with outdoor profile + internal/occupancy gains
+- CLI options, CSV export, and PNG plot
+"""
+import math, argparse, csv
+from dataclasses import dataclass
+from typing import Tuple, List
+
+class PID:
+    def __init__(self, kp: float, ki: float, kd: float, out_min: float = 0.0, out_max: float = 1.0, integral_limit: float = 5.0):
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.out_min, self.out_max = out_min, out_max
+        self.integral_limit = integral_limit
+        self.integral = 0.0
+        self.prev_error = None
+
+    def reset(self):
+        self.integral = 0.0
+        self.prev_error = None
+
+    def step(self, error: float, dt_hours: float) -> float:
+        p = self.kp * error
+        self.integral += error * dt_hours
+        if self.integral > self.integral_limit: self.integral = self.integral_limit
+        if self.integral < -self.integral_limit: self.integral = -self.integral_limit
+        i = self.ki * self.integral
+        d = 0.0
+        if self.prev_error is not None and dt_hours > 0:
+            d = self.kd * (error - self.prev_error) / dt_hours
+        self.prev_error = error
+        u = p + i + d
+        if u > self.out_max: u = self.out_max
+        if u < self.out_min: u = self.out_min
+        return u
+
+@dataclass
+class ZoneParams:
+    heat_capacity: float
+    ua: float
+    hvac_power_heat: float
+    hvac_power_cool: float
+    internal_gain_kw: float
+
+class Zone:
+    def __init__(self, params: ZoneParams, initial_temp_c: float):
+        self.p = params
+        self.temp_c = initial_temp_c
+
+    def step(self, outdoor_c: float, hvac_heat_frac: float, hvac_cool_frac: float, extra_internal_gain_kw: float, dt_hours: float):
+        envelope_kw = self.p.ua * (outdoor_c - self.temp_c)
+        hvac_kw = hvac_heat_frac * self.p.hvac_power_heat - hvac_cool_frac * self.p.hvac_power_cool
+        gains_kw = self.p.internal_gain_kw + extra_internal_gain_kw
+        net_kw = envelope_kw + hvac_kw + gains_kw
+        dT = (net_kw * dt_hours) / self.p.heat_capacity
+        self.temp_c += dT
+        return self.temp_c
+
+@dataclass
+class ScheduleEntry:
+    start_hour: int
+    heat_set_c: float
+    cool_set_c: float
+
+class DailySchedule:
+    def __init__(self, entries: List[ScheduleEntry]):
+        self.entries = sorted(entries, key=lambda e: e.start_hour)
+        if not self.entries or self.entries[0].start_hour != 0:
+            raise ValueError("First schedule entry must start at 0h")
+
+    def setpoints_at(self, hour: float) -> Tuple[float, float]:
+        h = int(hour) % 24
+        active = self.entries[0]
+        for e in self.entries:
+            if e.start_hour <= h:
+                active = e
+            else:
+                break
+        return active.heat_set_c, active.cool_set_c
+
+def default_schedule():
+    return DailySchedule([
+        ScheduleEntry(0,  19.0, 26.0),
+        ScheduleEntry(6,  21.0, 25.0),
+        ScheduleEntry(9,  19.0, 26.0),
+        ScheduleEntry(17, 22.0, 24.5),
+        ScheduleEntry(22, 20.0, 26.0),
+    ])
+
+def occupancy_gain_kw(hour: float) -> float:
+    h = hour % 24
+    if 0 <= h < 6: return 0.1
+    if 6 <= h < 9: return 0.3
+    if 9 <= h < 17: return 0.15
+    if 17 <= h < 22: return 0.35
+    return 0.2
+
+from dataclasses import dataclass
+@dataclass
+class Deadband:
+    half_band_c: float = 0.4
+
+class ThermostatLogic:
+    def __init__(self, pid_heat: PID, pid_cool: PID, deadband: Deadband = Deadband(), min_off_minutes: int = 5):
+        self.pid_heat = pid_heat
+        self.pid_cool = pid_cool
+        self.deadband = deadband
+        self.min_off_minutes = min_off_minutes
+        self._last_change_min = -1e9
+        self._mode = "off"
+
+    def step(self, now_min: float, temp_c: float, heat_sp: float, cool_sp: float, dt_min: float):
+        if temp_c < heat_sp - self.deadband.half_band_c:
+            desired = "heat"
+        elif temp_c > cool_sp + self.deadband.half_band_c:
+            desired = "cool"
+        else:
+            desired = "off"
+
+        if desired != self._mode and (now_min - self._last_change_min) < self.min_off_minutes:
+            desired = self._mode
+
+        heat_frac = cool_frac = 0.0
+        if desired == "heat":
+            heat_frac = self.pid_heat.step(heat_sp - temp_c, dt_min/60.0)
+            self.pid_cool.reset()
+        elif desired == "cool":
+            cool_frac = self.pid_cool.step(temp_c - cool_sp, dt_min/60.0)
+            self.pid_heat.reset()
+        else:
+            self.pid_heat.reset(); self.pid_cool.reset()
+
+        if desired != self._mode:
+            self._mode = desired
+            self._last_change_min = now_min
+
+        return heat_frac, cool_frac, self._mode
+
+def outdoor_profile_c(hour: float) -> float:
+    return 15.0 + 7.0 * math.sin((hour - 5) / 24.0 * 2.0 * math.pi)
+
+def run_sim(hours=24, dt_min=1, init_temp=20.0, csv_path=None, png_path=None):
+    params = ZoneParams(heat_capacity=12.0, ua=0.6, hvac_power_heat=4.0, hvac_power_cool=3.5, internal_gain_kw=0.2)
+    zone = Zone(params, initial_temp_c=init_temp)
+    schedule = default_schedule()
+    pid_heat = PID(kp=0.7, ki=0.15, kd=0.0)
+    pid_cool = PID(kp=0.7, ki=0.15, kd=0.0)
+    logic = ThermostatLogic(pid_heat, pid_cool, Deadband(0.4), min_off_minutes=5)
+
+    steps = int(hours * 60 / dt_min)
+    rows = []
+    for i in range(steps):
+        m = i * dt_min
+        hr = m / 60.0
+        Tout = outdoor_profile_c(hr)
+        Hsp, Csp = schedule.setpoints_at(hr)
+        heat_frac, cool_frac, mode = logic.step(m, zone.temp_c, Hsp, Csp, dt_min)
+        Tzone = zone.step(Tout, heat_frac, cool_frac, occupancy_gain_kw(hr), dt_min/60.0)
+        rows.append({
+            "minute": m, "hour": hr, "outdoor_c": Tout, "temp_c": Tzone,
+            "set_heat_c": Hsp, "set_cool_c": Csp, "mode": mode,
+            "heat_frac": heat_frac, "cool_frac": cool_frac
+        })
+
+    print("hr  Tout  Tzone  Hsp  Csp  mode  H%  C%")
+    for r in rows[::int(60/dt_min)]:
+        print(f"{r['hour']:02.0f}  {r['outdoor_c']:>4.1f}  {r['temp_c']:>5.1f}  {r['set_heat_c']:>3.1f}  {r['set_cool_c']:>3.1f}  {r['mode']:^5}  {int(r['heat_frac']*100):>3d}  {int(r['cool_frac']*100):>3d}")
+
+    if csv_path:
+        with open(csv_path, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+        print(f"Wrote CSV: {csv_path}")
+
+    if png_path:
+        import matplotlib.pyplot as plt
+        hours_list = [r["hour"] for r in rows]
+        tzone_list = [r["temp_c"] for r in rows]
+        tout_list = [r["outdoor_c"] for r in rows]
+        hsp_list = [r["set_heat_c"] for r in rows]
+        csp_list = [r["set_cool_c"] for r in rows]
+        plt.figure(figsize=(10,5))
+        plt.plot(hours_list, tout_list, label="Outdoor °C")
+        plt.plot(hours_list, tzone_list, label="Zone °C")
+        plt.plot(hours_list, hsp_list, label="Heat SP °C")
+        plt.plot(hours_list, csp_list, label="Cool SP °C")
+        plt.xlabel("Hour")
+        plt.ylabel("Temperature (°C)")
+        plt.title("HVAC PID Simulation")
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(png_path, dpi=160)
+        print(f"Wrote PNG: {png_path}")
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hours", type=float, default=24)
+    ap.add_argument("--dt-min", type=int, default=1)
+    ap.add_argument("--init-temp", type=float, default=20.0)
+    ap.add_argument("--csv", default="/mnt/data/hvac_run.csv")
+    ap.add_argument("--png", default="/mnt/data/hvac_plot.png")
+    args = ap.parse_args()
+    run_sim(hours=args.hours, dt_min=args.dt_min, init_temp=args.init_temp, csv_path=args.csv, png_path=args.png)
+
+if __name__ == "__main__":
+    main()
+'''
+open("/mnt/data/solution1_hvac_pid.py", "w").write(code)
+
+import subprocess, sys
+subprocess.run([sys.executable, "/mnt/data/solution1_hvac_pid.py"], check=True)
+
+print("/mnt/data/solution1_hvac_pid.py")
+print("/mnt/data/hvac_run.csv")
+print("/mnt/data/hvac_plot.png")
